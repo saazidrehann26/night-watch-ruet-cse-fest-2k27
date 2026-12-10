@@ -6,7 +6,7 @@ each one means.
 
 from __future__ import annotations
 
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta, timezone
 
 from app.engine.facts import compute_facts, compute_feature, event_field
 from app.schemas.events import NightEvent
@@ -266,3 +266,112 @@ class TestEventFields:
     def test_an_empty_string_is_present(self) -> None:
         current = _transfer(9, _ts(23, 20), 1000, memo="")
         assert event_field(current, "event.memo") == ""
+
+
+class TestAuditFixes:
+    def test_dev_big_60m_counts_large_earlier_events_only(self) -> None:
+        current = _transfer(9, _ts(23, 20), 15000, device_id="D-1")
+        history = [
+            _transfer(2, _ts(22, 20), 10000, device_id="D-1"),  # exact t-60m, counts
+            _transfer(3, _ts(23, 10), 9999, device_id="D-1"),   # < 10000, skipped
+            _event(
+                4,
+                "MFS_CASHOUT",
+                _ts(23, 15),
+                customer={"id": "C-1"},
+                account_id="A-1",
+                amount=12000,
+                agent_id="AG-1",
+                geo="Dhaka",
+                device_id="D-1",
+            ),
+        ]
+        assert compute_feature("f.dev_big_60m", current, history) == 2
+
+    def test_counts_current_features_include_current_when_not_in_history(self) -> None:
+        # f.out_sum_30m_inc
+        t1 = _transfer(2, _ts(23, 10), 500)
+        t2 = _transfer(3, _ts(23, 20), 1000)
+        assert compute_feature("f.out_sum_30m_inc", t2, [t1]) == 1500
+
+        # f.senders_to_cp_60m and f.senders_15m and f.cp_senders_30m
+        other_sender = _transfer(2, _ts(23, 12), 500, account_id="A-2")
+        assert compute_feature("f.senders_to_cp_60m", t2, [other_sender]) == 2
+        assert compute_feature("f.senders_15m", t2, [other_sender]) == 2
+        assert compute_feature("f.cp_senders_30m", t2, [other_sender]) == 2
+
+        # f.agents_90m
+        mfs_prev = _event(
+            2,
+            "MFS_CASHOUT",
+            _ts(23, 5),
+            customer={"id": "C-1"},
+            account_id="A-1",
+            amount=500,
+            agent_id="AG-1",
+            geo="Dhaka",
+        )
+        mfs_curr = _event(
+            3,
+            "MFS_CASHOUT",
+            _ts(23, 20),
+            customer={"id": "C-1"},
+            account_id="A-1",
+            amount=500,
+            agent_id="AG-2",
+            geo="Dhaka",
+        )
+        assert compute_feature("f.agents_90m", mfs_curr, [mfs_prev]) == 2
+
+        # f.card_max_120m
+        c_prev = _event(
+            2,
+            "CARD_TXN",
+            _ts(23, 5),
+            customer={"id": "C-1"},
+            account_id="A-1",
+            amount=500,
+            card_id="CARD-1",
+            merchant={"id": "M-1"},
+            entry_mode="POS",
+        )
+        c_curr = _event(
+            3,
+            "CARD_TXN",
+            _ts(23, 20),
+            customer={"id": "C-1"},
+            account_id="A-1",
+            amount=2500,
+            card_id="CARD-1",
+            merchant={"id": "M-1"},
+            entry_mode="POS",
+        )
+        assert compute_feature("f.card_max_120m", c_curr, [c_prev]) == 2500
+
+    def test_utc_timestamp_converts_to_dhaka_for_hour_and_first_seen_days(self) -> None:
+        # 2026-12-10T20:00:00Z == 2026-12-11T02:00:00+06:00 (hour 2, Dec 11 in Dhaka)
+        utc_ts = datetime(2026, 12, 10, 20, 0, 0, tzinfo=UTC)
+        current = _transfer(
+            9,
+            utc_ts,
+            1000,
+            counterparty={
+                "account_id": "X-1",
+                "bank": "Eastern Bank",
+                "name": "Payee",
+                "first_seen": "2026-12-10",
+            },
+        )
+        facts = compute_facts(
+            current, [], None, set(), [], ["txn.hour", "counterparty.first_seen_days"]
+        )
+        assert facts["txn.hour"] == 2
+        assert facts["counterparty.first_seen_days"] == 1
+
+    def test_account_balance_and_geo_is_home_are_none_on_non_money_out(self) -> None:
+        login = _login(2, _ts(23, 0), geo="Dhaka", customer={"id": "C-1", "home_geo": "Dhaka"})
+        facts = compute_facts(
+            login, [], 50000, set(), [], ["account.balance", "txn.geo_is_home"]
+        )
+        assert facts["account.balance"] is None
+        assert facts["txn.geo_is_home"] is None

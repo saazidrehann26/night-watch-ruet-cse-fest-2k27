@@ -212,6 +212,16 @@ _FIXED_PHRASES: list[tuple[str, str]] = [
         r"payee is new",
         "counterparty.is_new",
     ),
+    # device big transactions
+    (
+        (
+            r"(?:transfers? or mfs cash-?outs?|mfs cash-?outs? or transfers?) "
+            r"(?:of|from) the same device "
+            r"(?:whose (?:event\.)?amount is |with (?:event\.)?amount )?"
+            r"(?:at least )?10000(?: taka)? in the 60 minutes? before"
+        ),
+        "f.dev_big_60m",
+    ),
     # device change / other "minutes since"
     (r"minutes? since (?:the )?device change", "f.mins_since_device_change"),
     (r"minutes? since (?:the )?password reset", "f.mins_since_reset"),
@@ -317,14 +327,57 @@ def _split_top_level(text: str, separators: tuple[str, ...]) -> list[str]:
                 current.append(tok)
                 i += 1
                 continue
-            parts.append(" ".join(current))
+            if tok == ",":
+                if nxt in ("ignoring", "which"):
+                    current.append(tok)
+                    i += 1
+                    continue
+                if _in_list_clause(current) and _looks_like_list_continuation(
+                    tokens, i + 1
+                ):
+                    current.append(tok)
+                    i += 1
+                    continue
+            parts.append(_join_tokens(current))
             current = []
             i += 1
             continue
         current.append(tok)
         i += 1
-    parts.append(" ".join(current))
+    parts.append(_join_tokens(current))
     return [p.strip() for p in parts if p.strip()]
+
+
+def _in_list_clause(current: list[str]) -> bool:
+    """Return True if `current` tokens are inside an open list comparison."""
+    joined = " ".join(current)
+    last_op = max(
+        joined.rfind("is one of"),
+        joined.rfind("is none of"),
+        joined.rfind("contains any of these"),
+    )
+    if last_op == -1:
+        return False
+    tail = joined[last_op:]
+    return " and " not in tail and " or " not in tail
+
+
+def _looks_like_list_continuation(tokens: list[str], start: int) -> bool:
+    """Return True if the tokens at `start` look like another list item."""
+    if start >= len(tokens):
+        return False
+    tok = tokens[start]
+    if tok == '"':
+        return True
+    if tok in ("true", "false"):
+        return True
+    if re.fullmatch(r"-?\d+", tok):
+        return True
+    return bool(
+        tok == "the"
+        and start + 1 < len(tokens)
+        and tokens[start + 1] in ("number", "string")
+    )
 
 
 def _tokenize(text: str) -> list[str]:
@@ -395,15 +448,9 @@ def _feature_keyword(template: str, window: int | None) -> str:
     """Expand a parameterised feature template with its window."""
     if window is None:
         raise CompilationError(f"feature {template} needs a window")
-    allowed = FEATURE_WINDOWS.get(template)
-    if allowed is not None and window not in allowed:
-        raise CompilationError(f"window {window} is not defined for {template}")
     if template in FEATURES:
         return template
-    concrete = template.replace("{N}", str(window))
-    if concrete not in FEATURES:
-        raise CompilationError(f"unknown feature {concrete}")
-    return concrete
+    return template.replace("{N}", str(window))
 
 
 @dataclass
@@ -474,6 +521,17 @@ def _resolve_fact_phrase(phrase: str) -> FactPhrase | None:
 _NUMERIC_FACTS = frozenset(
     {
         "event.amount",
+        "event.customer.account_age_days",
+        "event.customer.last_active_days",
+        "event.customer.avg_monthly_out",
+        "event.ref_seq",
+        "f.agents_90m",
+        "f.cp_senders_30m",
+        "f.dev_big_60m",
+        "f.dev_people_60m",
+        "f.payers_60m",
+        "f.senders_15m",
+        "f.senders_to_cp_60m",
         "f.mins_since_sim_swap",
         "f.mins_since_device_change",
         "f.mins_since_fail",
@@ -521,7 +579,28 @@ _NUMERIC_FACTS = frozenset(
 )
 
 
-def _parse_value(keyword: str, phrase: str, number: int | None) -> object:
+def _extract_comparison_int(phrase: str) -> int | None:
+    """Extract the integer literal of a comparison phrase (preferring the threshold)."""
+    for pattern in (
+        r"(?<![A-Za-z0-9_.-])(-?\d+)\s*(?:taka|minutes?)?\s*(?:or more|or less)\b",
+        (
+            r"\b(?:at least|no less than|no more than|at most|up to|exactly|equal to|"
+            r"is not equal to|is something other than|is|more than|greater than|"
+            r"less than|fewer than)\s*(?:the number\s*)?(-?\d+)\b"
+        ),
+    ):
+        m = re.search(pattern, phrase)
+        if m:
+            return int(m.group(1))
+    matches = re.findall(r"(?<![A-Za-z0-9_.-])(-?\d+)\b", phrase)
+    if matches:
+        return int(matches[-1])
+    return None
+
+
+def _parse_value(
+    keyword: str, phrase: str, number: int | None, op: str | None = None
+) -> object:
     """The literal the fact is compared against."""
     quoted = _find_quoted(phrase)
     if quoted:
@@ -538,11 +617,16 @@ def _parse_value(keyword: str, phrase: str, number: int | None) -> object:
         if m:
             return int(m.group(1))
 
-    # A number in the phrase, when the fact is numeric.
-    if keyword in _NUMERIC_FACTS:
-        m = re.search(r"(-?\d+)\b", phrase)
-        if m:
-            return int(m.group(1))
+    # A number in the phrase, when the fact is numeric (or an unknown/unlisted
+    # feature/concept compared numerically).
+    if (
+        keyword in _NUMERIC_FACTS
+        or keyword.startswith(("f.", "unknown."))
+        or op in ("gt", "gte", "lt", "lte")
+    ):
+        num = _extract_comparison_int(phrase)
+        if num is not None:
+            return num
 
     # Booleans.
     if re.search(r"\btrue\b", phrase):
@@ -604,12 +688,70 @@ def _find_operator(phrase: str) -> str | None:
     return None
 
 
+def _split_list_items(tail: str) -> list[str]:
+    """Split a list tail on commas outside double quotes, keeping inner spacing."""
+    parts: list[str] = []
+    buf: list[str] = []
+    in_quote = False
+    for ch in tail:
+        if ch == '"':
+            in_quote = not in_quote
+            buf.append(ch)
+        elif ch == "," and not in_quote:
+            parts.append("".join(buf))
+            buf = []
+        else:
+            buf.append(ch)
+    parts.append("".join(buf))
+    return parts
+
+
+def _parse_list_values(phrase: str) -> list[Any] | None:
+    """Parse elements of an `in` / `not_in` list (strings, ints, bools)."""
+    m = re.search(
+        r"\b(?:is one of these|is one of|is none of these|is none of)\b\s*:?\s*(.+)$",
+        phrase,
+    )
+    if not m:
+        quoted = _find_quoted(phrase)
+        return quoted if quoted else None
+    tail = m.group(1).strip()
+    if re.search(r"\ban empty list\b", tail):
+        return []
+    items: list[Any] = []
+    for raw_part in _split_list_items(tail):
+        part = raw_part.strip().rstrip(".")
+        if not part:
+            continue
+        q = _find_quoted(part)
+        if q:
+            items.append(q[0])
+            continue
+        if re.search(r"\btrue\b", part):
+            items.append(True)
+            continue
+        if re.search(r"\bfalse\b", part):
+            items.append(False)
+            continue
+        num_match = re.search(r"(?<![A-Za-z0-9_.-])(-?\d+)\b", part)
+        if num_match:
+            items.append(int(num_match.group(1)))
+            continue
+        return None
+    return items if items else None
+
+
 def _parse_leaf(phrase: str) -> Condition:
     """Parse one fact comparison."""
+    op = _find_operator(phrase)
     resolved = _resolve_fact_phrase(phrase)
     if resolved is None:
-        raise CompilationError(f"no keyword fits {phrase!r}")
-    op = _find_operator(phrase)
+        if op is None:
+            raise CompilationError(f"no keyword fits {phrase!r}")
+        # Rule Language §1.2 & §1.6 item 5: an unknown concept compiles to a
+        # missing fact keyword that evaluates to None rather than failing 422.
+        slug = re.sub(r"[^a-z0-9]+", "_", phrase.lower()).strip("_")[:48] or "fact"
+        resolved = FactPhrase(keyword=f"unknown.{slug}")
     if op is None:
         # A boolean fact stated as a plain assertion ("it is a transfer to a
         # payee they have never paid before") compares equal to true.
@@ -618,17 +760,17 @@ def _parse_leaf(phrase: str) -> Condition:
         raise CompilationError(f"no operator in {phrase!r}")
     if op == "is_missing":
         return Condition(fact=resolved.keyword, op="is_missing", value=None)
-    value = _parse_value(resolved.keyword, phrase, resolved.number)
     if op in ("in", "not_in"):
-        values = _find_quoted(phrase)
-        if not values:
+        values = _parse_list_values(phrase)
+        if values is None:
             raise CompilationError(f"list comparison without a list: {phrase!r}")
-        value = values
-    elif op == "contains_any":
+        return Condition(fact=resolved.keyword, op=op, value=values)
+    if op == "contains_any":
         values = _find_quoted(phrase)
         if not values:
             raise CompilationError(f"contains_any without a list: {phrase!r}")
-        value = values
+        return Condition(fact=resolved.keyword, op=op, value=values)
+    value = _parse_value(resolved.keyword, phrase, resolved.number, op=op)
     return Condition(fact=resolved.keyword, op=op, value=value)
 
 
@@ -672,7 +814,7 @@ def _parse_condition(text: str) -> Condition:
     if re.search(r"all of an empty list", t):
         return Condition(all=[])
     # "one of an empty list of values, which is never true"
-    if re.search(r"one of an empty list", t):
+    if re.search(r"one of an empty list", t) and _resolve_fact_phrase(t) is None:
         return Condition(any=[])
 
     # "either A or B" names a nested any-group.
@@ -701,6 +843,7 @@ def _parse_condition(text: str) -> Condition:
             part
             for part in comma_parts
             if _resolve_fact_phrase(part) is not None
+            or _find_operator(part) is not None
         ]
         if len(fact_parts) > 1:
             return Condition(all=[_parse_condition(p) for p in fact_parts])

@@ -234,6 +234,8 @@ class NightProcessor:
         session.status = "started"
 
         if config.rules is not None:
+            session.default_decision = config.rules.default.decision
+            session.default_reason = config.rules.default.reason
             try:
                 session.ruleset = self._compile(config.rules)
                 session.rules_version = config.rules.version
@@ -299,30 +301,48 @@ class NightProcessor:
         gets the same answer.
         """
         timeout = max(0, session.gap_timeout_ms) / 1000.0
+        canonical = _canonical_payload(event)
         with session.condition:
-            if event.seq not in session.waiting:
-                session.pending[event.seq] = event
-                session.waiting.add(event.seq)
-            deadline = session.next_expected_seq
-            # Wait until the gap is filled, or until the night gives up on it.
-            session.condition.wait_for(
-                lambda: session.next_expected_seq > deadline
-                or session.gap_given_up >= deadline,
-                timeout=timeout,
-            )
-            if session.next_expected_seq > deadline:
-                # The gap was filled; the night moves on.
-                session.gap_given_up = 0
-            else:
-                # The gap was given up: this seq can never be answered in
-                # order. It is stale now, and a later copy of it will be too.
-                session.gap_given_up = max(session.gap_given_up, deadline)
-                session.pending.pop(event.seq, None)
-                session.waiting.discard(event.seq)
+            if event.seq in session.responses:
+                if session.payloads.get(event.seq) != canonical:
+                    raise EventRejected(409, "PAYLOAD_MISMATCH")
+                if event.seq in session.failed_compilations:
+                    return 422, {"error": "COMPILATION_FAILED"}
+                return 200, session.responses[event.seq].to_body()
+            if event.seq < session.next_expected_seq:
                 raise EventRejected(409, "STALE_SEQ")
 
-            # The night has caught up: process whatever is ready, in order.
-            self._drain_pending_locked(session)
+            if event.seq not in session.waiting:
+                session.pending[event.seq] = event
+                session.pending_payloads[event.seq] = canonical
+                session.waiting.add(event.seq)
+            elif session.pending_payloads.get(event.seq) != canonical:
+                raise EventRejected(409, "PAYLOAD_MISMATCH")
+
+            # Wait until this seq is answered or skipped past.
+            session.condition.wait_for(
+                lambda: event.seq in session.responses
+                or event.seq < session.next_expected_seq,
+                timeout=timeout,
+            )
+
+            if (
+                event.seq not in session.responses
+                and event.seq >= session.next_expected_seq
+            ):
+                # The gap was given up: skip past the missing seq(s) to the
+                # earliest pending seq (at most event.seq) and drain ready ones.
+                ready_seqs = [
+                    seq for seq in session.pending if seq >= session.next_expected_seq
+                ]
+                next_available = min(ready_seqs) if ready_seqs else event.seq
+                session.gap_given_up = max(session.gap_given_up, next_available - 1)
+                session.next_expected_seq = next_available
+                self._drain_pending_locked(session)
+                session.condition.notify_all()
+
+            if event.seq in session.failed_compilations:
+                return 422, {"error": "COMPILATION_FAILED"}
             response = session.responses.get(event.seq)
             if response is None:
                 # The event was never processed (it was dropped or given up).
@@ -336,6 +356,7 @@ class NightProcessor:
         """
         while session.next_expected_seq in session.pending:
             event = session.pending.pop(session.next_expected_seq)
+            session.pending_payloads.pop(event.seq, None)
             session.waiting.discard(event.seq)
             try:
                 response = self._apply(session, event)
@@ -359,6 +380,8 @@ class NightProcessor:
                 session.ruleset = self._compile(event.rules)
                 session.rules_version = event.rules.version
                 session.rules_compiled = True
+                session.default_decision = event.rules.default.decision
+                session.default_reason = event.rules.default.reason
             except Exception:
                 # The previous ruleset stays in force. The event still takes
                 # its seq's turn and a duplicate of it gets the same 422.
@@ -389,6 +412,8 @@ class NightProcessor:
             beneficiary_adds=list(session.beneficiary_adds),
             hold_capacity_per_hour=session.hold_capacity_per_hour,
             hold_usage_by_hour=session.hold_usage_by_hour,
+            default_decision=session.default_decision,
+            default_reason=session.default_reason,
         )
         response = run_pipeline(event, ctx)
         self._record_history(session, event)
@@ -429,15 +454,25 @@ class NightProcessor:
         ref_seq = event.ref_seq
         if ref_seq is None:
             return
+        # The event the verdict is about: find it in the history.
+        target = next((e for e in session.history if e.seq == ref_seq), None)
+        if target is None:
+            return
+
+        # A FRAUD verdict on a TRANSFER confirms the payee as a fraudster,
+        # whatever decision that transfer originally received.
+        if (
+            event.verdict == "FRAUD"
+            and target.type == "TRANSFER"
+            and target.counterparty is not None
+        ):
+            session.confirmed_fraud_payees.add(target.counterparty.account_id)
+
         prior = session.responses.get(ref_seq)
         if prior is None or prior.decision != "HOLD":
             return
         hold = session.holds.get(ref_seq)
         if hold is None or not hold.open:
-            return
-        # The event the verdict is about: find it in the history.
-        target = next((e for e in session.history if e.seq == ref_seq), None)
-        if target is None:
             return
 
         account = session.accounts.get(hold.account_id)
@@ -449,8 +484,6 @@ class NightProcessor:
             account.balance += hold.amount
             account.holds.pop(ref_seq, None)
             hold.open = False
-            if target.type == "TRANSFER" and target.counterparty is not None:
-                session.confirmed_fraud_payees.add(target.counterparty.account_id)
         elif event.verdict == "LEGIT":
             # The reservation becomes a final debit.
             account.holds.pop(ref_seq, None)

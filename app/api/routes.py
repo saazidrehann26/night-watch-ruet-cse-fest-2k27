@@ -390,8 +390,7 @@ async def evaluate_rules_route(request: Request) -> JSONResponse:
             matched.append(rule.id)
             if rule.then_reason != "NONE":
                 reason_codes.append(rule.then_reason)
-            if decision is None:
-                decision = rule.then_decision
+            decision = rule.then_decision
             if rule.then_decision == "DECLINE" and rule.then_freeze:
                 freeze = True
             if rule.stop:

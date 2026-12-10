@@ -88,6 +88,10 @@ FEATURES: dict[str, FeatureSpec] = {
         "counterparty.account_id", (TRANSFER,), 30, True, "distinct",
         key_value="account_id",
     ),
+    "f.dev_big_60m": _f(
+        "device_id", (TRANSFER, MFS_CASHOUT), 60, False, "count",
+        amount_min=10000,
+    ),
     "f.dev_fail_30m": _f(
         "device_id", (LOGIN,), 30, False, "count", success_is=False
     ),
@@ -128,7 +132,7 @@ FEATURES: dict[str, FeatureSpec] = {
         key_value="account_id",
     ),
     "f.senders_to_cp_60m": _f(
-        "counterparty.account_id", (TRANSFER,), 60, False, "distinct",
+        "counterparty.account_id", (TRANSFER,), 60, True, "distinct",
         key_value="account_id",
     ),
     "f.small_card_10m": _f(

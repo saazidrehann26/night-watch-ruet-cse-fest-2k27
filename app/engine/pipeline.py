@@ -19,8 +19,10 @@ follow step 4.
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 from typing import Any
+
+DHAKA_TZ = timezone(timedelta(hours=6))
 
 from ..schemas.events import NightEvent
 from ..schemas.responses import Action, DecisionResponse
@@ -52,6 +54,8 @@ class PipelineContext:
     )
     hold_capacity_per_hour: int = 0
     hold_usage_by_hour: dict[str, int] = field(default_factory=dict)
+    default_decision: str = "APPROVE"
+    default_reason: str = "NONE"
 
     def customer_id_of(self, account_id: str | None) -> str | None:
         if account_id is None:
@@ -61,8 +65,11 @@ class PipelineContext:
 
 
 def dhaka_hour_key(ts: datetime) -> str:
-    """The hour bucket a hold consumes capacity from."""
-    return ts.strftime("%Y-%m-%dT%H")
+    """The hour bucket a hold consumes capacity from (UTC+06:00)."""
+    dhaka_ts = (
+        ts.astimezone(DHAKA_TZ) if ts.tzinfo is not None else ts.replace(tzinfo=DHAKA_TZ)
+    )
+    return dhaka_ts.strftime("%Y-%m-%dT%H")
 
 
 def build_response(
@@ -133,9 +140,17 @@ def evaluate_rules(
     ruleset = ctx.ruleset
     if ruleset is None:
         # A failed SESSION_START leaves the night with no rules: every event
-        # that reaches the rule engine gets the ruleset's default. With no
-        # ruleset at all there is nothing to fall back to, so APPROVE/NONE.
-        return "APPROVE", ["NONE"], [], {}, "APPROVE (NONE).", False
+        # that reaches the rule engine gets the ruleset's default.
+        decision = ctx.default_decision
+        reason_codes = [ctx.default_reason]
+        return (
+            decision,
+            reason_codes,
+            [],
+            {},
+            _explain(decision, [], reason_codes, {}),
+            False,
+        )
 
     account = ctx.accounts.get(event.account_id or "")
     balance_before = account.balance if account else None
@@ -171,8 +186,7 @@ def evaluate_rules(
             reason_codes.append(rule.then_reason)
         # The last matching rule sets the decision, unless a stop rule ended
         # the evaluation.
-        if decision is None:
-            decision = rule.then_decision
+        decision = rule.then_decision
         if rule.then_decision == "DECLINE" and rule.then_freeze:
             freeze = True
         if rule.stop:

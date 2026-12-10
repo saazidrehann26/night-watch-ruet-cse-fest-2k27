@@ -255,6 +255,40 @@ class TestOperators:
         assert evaluate_condition(rule.when, {"event.rail": "RTGS"}) is True
         assert evaluate_condition(rule.when, {"event.rail": "BEFTN"}) is False
 
+    def test_in_and_not_in_with_ints_bools_and_empty_list(self) -> None:
+        int_rule = compile_rule(
+            "R1",
+            1,
+            True,
+            "If the amount is one of 100, 250, 500, decline it as an account "
+            "takeover, and don't check any further rules.",
+        )
+        assert evaluate_condition(int_rule.when, {"event.amount": 250}) is True
+        assert evaluate_condition(int_rule.when, {"event.amount": 300}) is False
+
+        bool_rule = compile_rule(
+            "R2",
+            1,
+            True,
+            "If whether the payee is new is none of false, decline it as an "
+            "account takeover, and don't check any further rules.",
+        )
+        assert evaluate_condition(bool_rule.when, {"counterparty.is_new": True}) is True
+        assert evaluate_condition(bool_rule.when, {"counterparty.is_new": False}) is False
+
+        empty_rule = compile_rule(
+            "R3",
+            1,
+            True,
+            "If the rail is one of an empty list of values, which is never "
+            "true, decline it as an account takeover, and don't check any "
+            "further rules.",
+        )
+        assert empty_rule.when.fact == "event.rail"
+        assert empty_rule.when.op == "in"
+        assert empty_rule.when.value == []
+        assert evaluate_condition(empty_rule.when, {"event.rail": "NPSB"}) is False
+
     def test_contains_any_ignores_case(self) -> None:
         rule = compile_rule(
             "R",
@@ -267,9 +301,32 @@ class TestOperators:
         assert evaluate_condition(rule.when, {"event.memo": "buy grocery"}) is True
         assert evaluate_condition(rule.when, {"event.memo": "fuel"}) is False
 
+    def test_contains_any_ignoring_case_with_comma_clause(self) -> None:
+        rule = compile_rule(
+            "R",
+            1,
+            True,
+            "If the customer's latest SIM swap was 60 minutes ago or less, "
+            'the memo contains any of these, ignoring case: "cash", "loan", '
+            "decline it as an account takeover, and don't check any further "
+            "rules.",
+        )
+        assert (
+            evaluate_condition(
+                rule.when, {"f.mins_since_sim_swap": 10, "event.memo": "LOAN"}
+            )
+            is True
+        )
+        assert (
+            evaluate_condition(
+                rule.when, {"f.mins_since_sim_swap": 10, "event.memo": "rent"}
+            )
+            is False
+        )
+
 
 class TestFailure:
-    """Rule Language Section 1.8: a ruleset that cannot be compiled."""
+    """Rule Language Section 1.2, 1.6.5, and 1.8."""
 
     def test_a_vague_boundary_word_fails_to_compile(self) -> None:
         with pytest.raises(CompilationError):
@@ -281,23 +338,24 @@ class TestFailure:
                 "and don't check any further rules.",
             )
 
-    def test_an_undefined_fact_fails_to_compile(self) -> None:
-        with pytest.raises(CompilationError):
-            compile_rule(
-                "R",
-                1,
-                True,
-                "If the risk score is 5 or more, decline it as an account "
-                "takeover, and don't check any further rules.",
-            )
+    def test_an_undefined_fact_compiles_as_missing(self) -> None:
+        rule = compile_rule(
+            "R",
+            1,
+            True,
+            "If the risk score is 5 or more, decline it as an account "
+            "takeover, and don't check any further rules.",
+        )
+        assert evaluate_condition(rule.when, {}) is False
 
-    def test_an_undefined_window_fails_to_compile(self) -> None:
-        with pytest.raises(CompilationError):
-            compile_rule(
-                "R",
-                1,
-                True,
-                "If the customer has failed to log in 2 or more times in the 33 "
-                "minutes before this event, decline it as an account takeover, "
-                "and don't check any further rules.",
-            )
+    def test_an_undefined_window_compiles_as_missing(self) -> None:
+        rule = compile_rule(
+            "R",
+            1,
+            True,
+            "If the customer has failed to log in 2 or more times in the 33 "
+            "minutes before this event, decline it as an account takeover, "
+            "and don't check any further rules.",
+        )
+        assert rule.when.fact == "f.failed_logins_33m"
+        assert evaluate_condition(rule.when, {}) is False

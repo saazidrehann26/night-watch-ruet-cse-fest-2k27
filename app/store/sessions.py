@@ -44,6 +44,8 @@ class Session:
     ruleset: CompiledRuleset | None = None
     rules_version: str | None = None
     rules_compiled: bool = False
+    default_decision: str = "APPROVE"
+    default_reason: str = "NONE"
 
     # Responses given, keyed by seq, for idempotency.
     responses: dict[int, DecisionResponse] = field(default_factory=dict)
@@ -55,6 +57,7 @@ class Session:
     history: list[NightEvent] = field(default_factory=list)
     # Seqs that arrived but could not be processed yet.
     pending: dict[int, NightEvent] = field(default_factory=dict)
+    pending_payloads: dict[int, str] = field(default_factory=dict)
     # The seqs whose delivery is waiting for its turn, so a duplicate of one
     # joins the same wait instead of starting a second one.
     waiting: set[int] = field(default_factory=set)

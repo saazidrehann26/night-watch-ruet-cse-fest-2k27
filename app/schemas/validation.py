@@ -174,6 +174,39 @@ def parse_event(payload: Any) -> NightEvent:
         if field not in payload or payload[field] is None:
             raise PayloadError("MISSING_FIELD")
 
+    if event_type == "LOGIN" and not isinstance(payload.get("success"), bool):
+        raise PayloadError("INVALID_FIELD")
+
+    if event_type == "SESSION_START":
+        cfg = payload.get("config")
+        if not isinstance(cfg, dict):
+            raise PayloadError("INVALID_FIELD")
+        for ts_key in ("night_start", "night_end"):
+            if ts_key not in cfg or cfg[ts_key] is None:
+                raise PayloadError("MISSING_FIELD")
+            _check_timestamp(cfg[ts_key])
+        for int_key in ("hold_capacity_per_hour", "gap_timeout_ms"):
+            if int_key not in cfg or cfg[int_key] is None:
+                raise PayloadError("MISSING_FIELD")
+            if not _is_int(cfg[int_key]) or cfg[int_key] < 0:
+                raise PayloadError("INVALID_FIELD")
+        accounts = cfg.get("accounts")
+        if accounts is not None:
+            if not isinstance(accounts, list):
+                raise PayloadError("INVALID_FIELD")
+            for acc in accounts:
+                if not isinstance(acc, dict):
+                    raise PayloadError("INVALID_FIELD")
+                for req_k in ("account_id", "customer_id", "balance"):
+                    if req_k not in acc or acc[req_k] is None:
+                        raise PayloadError("MISSING_FIELD")
+                if not isinstance(acc["account_id"], str) or not isinstance(
+                    acc["customer_id"], str
+                ):
+                    raise PayloadError("INVALID_FIELD")
+                if not _is_int(acc["balance"]):
+                    raise PayloadError("INVALID_FIELD")
+
     # The values inside the blocks and the enums.
     _walk(payload, "")
 

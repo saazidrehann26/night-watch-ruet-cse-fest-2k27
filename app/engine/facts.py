@@ -16,8 +16,10 @@ Section 1.6 of the Rule Language defines how each feature is computed:
 from __future__ import annotations
 
 from collections.abc import Iterable
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 from typing import Any
+
+DHAKA_TZ = timezone(timedelta(hours=6))
 
 from ..schemas.events import NightEvent
 from .keywords import (
@@ -144,9 +146,13 @@ def compute_feature(
         # "If the current event has no value there, the feature is missing."
         return None
 
+    events = list(history)
+    if spec.counts_current and all(past.seq != current.seq for past in events):
+        events.append(current)
+
     current_ts = current.ts
     candidates: list[NightEvent] = []
-    for past in history:
+    for past in events:
         if past.type not in spec.kinds:
             continue
         if past.seq == current.seq and not spec.counts_current:
@@ -209,8 +215,10 @@ def compute_feature(
 
 
 def _dhaka_hour(ts: datetime) -> int:
-    """The hour a clock in Dhaka showed. All timestamps are UTC+06:00."""
-    return ts.astimezone(ts.tzinfo).hour if ts.tzinfo else ts.hour
+    """The hour a clock in Dhaka showed (UTC+06:00)."""
+    if ts.tzinfo is not None:
+        return ts.astimezone(DHAKA_TZ).hour
+    return ts.replace(tzinfo=DHAKA_TZ).hour
 
 
 def compute_builtin_fact(
@@ -218,16 +226,20 @@ def compute_builtin_fact(
     current: NightEvent,
     balance_before: int | None,
     confirmed_fraud_payees: set[str],
-    beneficiary_adds: list[tuple[str, datetime]],
+    beneficiary_adds: list[tuple[str, datetime, str | None]],
 ) -> Any:
     """Compute one of the built-in facts of Rule Language Section 1.5."""
     if keyword == "account.balance":
+        if not current.is_money_out:
+            return None
         return balance_before
     if keyword == "txn.hour":
         if not current.is_money_out:
             return None
         return _dhaka_hour(current.ts)
     if keyword == "txn.geo_is_home":
+        if not current.is_money_out:
+            return None
         geo = event_field(current, "geo")
         home = event_field(current, "customer.home_geo")
         if geo is None or home is None:
@@ -256,7 +268,11 @@ def compute_builtin_fact(
             seen_date = datetime.strptime(first_seen, "%Y-%m-%d").date()
         except (TypeError, ValueError):
             return None
-        current_date = current.ts.date()
+        current_date = (
+            current.ts.astimezone(DHAKA_TZ).date()
+            if current.ts.tzinfo is not None
+            else current.ts.date()
+        )
         return (current_date - seen_date).days
     if keyword == "counterparty.confirmed_fraud":
         if current.type != "TRANSFER":
