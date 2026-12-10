@@ -28,6 +28,7 @@ from ..schemas.events import NightEvent
 from ..schemas.responses import Action, DecisionResponse
 from .compiler import CompiledRuleset
 from .facts import compute_facts
+from .keywords import BUILTIN_FACTS, FEATURES
 from .ruleset import evaluate_condition
 
 
@@ -170,7 +171,7 @@ def evaluate_rules(
     facts = {
         name: value
         for name, value in all_facts.items()
-        if not name.startswith("event.")
+        if name in FEATURES or name in BUILTIN_FACTS
     }
 
     matched: list[str] = []

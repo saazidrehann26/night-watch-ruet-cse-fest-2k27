@@ -17,6 +17,7 @@ from typing import Any
 
 from .keywords import (
     BUILTIN_FACTS,
+    EVENT_FIELDS,
     FEATURE_WINDOWS,
     FEATURES,
     WORD_TO_DECISION,
@@ -132,8 +133,10 @@ def _normalize(text: str) -> str:
 # --- phrase tables ------------------------------------------------------------
 
 #: Direct phrase -> keyword table for the features with a fixed meaning.
+#: More specific patterns (filters, inclusive flags, multi-word qualifiers)
+#: must appear before general ones.
 _FIXED_PHRASES: list[tuple[str, str]] = [
-    # failed logins
+    # failed logins (threshold + window)
     (
         r"failed to log in (\d+) or more times in the (\d+) minutes? before",
         "f.failed_logins_{N}m",
@@ -143,26 +146,211 @@ _FIXED_PHRASES: list[tuple[str, str]] = [
         "f.failed_logins_{N}m",
     ),
     (
-        r"failed logins in the last (\d+) minutes",
+        r"failed logins? in the (?:last )?(\d+) minutes?",
         "f.failed_logins_{N}m",
     ),
-    # outgoing payments: the four kinds are always said with them
+    # device failed logins (30m) - must precede generic device/login phrases
     (
-        r"(?:already )?(?:made|sent) (\d+) or more outgoing payments? "
-        + r"\(transfers?, mfs cash-?outs?, card payments? or bill payments?\)",
+        r"(?:earlier )?failed logins? (?:of|from|on) (?:the )?same device .*?\b30 minutes?\b",
+        "f.dev_fail_30m",
+    ),
+    (
+        r"logins? (?:of|from|on) (?:the )?same device .*?success (?:equals |is )?false .*?\b30 minutes?\b",
+        "f.dev_fail_30m",
+    ),
+    (
+        r"same device .*?failed to log in .*?\b30 minutes?\b",
+        "f.dev_fail_30m",
+    ),
+    # outgoing payments count: the four kinds or explicit outgoing payments
+    (
+        (r"(?:already )?(?:made|sent) (\d+) or more outgoing payments? "
+        r"\(transfers?, mfs cash-?outs?, card payments? or bill payments?\)"),
         "f.out_count_{N}m",
     ),
     (
-        r"(?:already )?(?:made|sent) at least (\d+) outgoing payments? "
-        + r"\(transfers?, mfs cash-?outs?, card payments? or bill payments?\)",
+        (r"(?:already )?(?:made|sent) at least (\d+) outgoing payments? "
+        r"\(transfers?, mfs cash-?outs?, card payments? or bill payments?\)"),
+        "f.out_count_{N}m",
+    ),
+    # sums and maxima (must precede plain counts for the same event kinds)
+    (
+        (r"(?:sum|total(?: amount)?) of (?:the )?(?:event\.)?amounts? "
+        r"(?:over|of) (?:the )?(?:earlier )?transfers? (?:of|from) (?:the )?same account "
+        r".*?(?:never paid|first_seen is missing|new payee).*?\b90 minutes?\b"),
+        "f.out_new_sum_90m",
+    ),
+    (
+        (r"(?:sum|total(?: amount)?) of (?:the )?(?:earlier )?transfers? (?:of|from) "
+        r"(?:the )?same account to a new payee.*?\b90 minutes?\b"),
+        "f.out_new_sum_90m",
+    ),
+    (
+        (r"(?:sum|total(?: amount)?) of (?:the )?(?:event\.)?amounts? "
+        r"(?:over|of) (?:the )?(?:earlier )?(?:transfers? or logins?|logins? or transfers?) "
+        r"(?:of|by) (?:the )?same customer.*?\b60 minutes?\b"),
+        "f.cust_amt_60m",
+    ),
+    (
+        (r"(?:sum|total(?: amount)?) of (?:the )?(?:event\.)?amounts? "
+        r"(?:over|of) (?:the )?(?:earlier )?(?:outgoing payments?|transfers?, mfs cash-?outs?, card payments? or bill payments?)"
+        r".*?\b30 minutes?\b.*?(?:including|current event also counts|also counts)"),
+        "f.out_sum_30m_inc",
+    ),
+    (
+        (r"(?:sum|total(?: amount)?) of (?:the )?(?:event\.)?amounts? "
+        r"(?:over|of) (?:the )?(?:earlier )?(?:outgoing payments?|transfers?, mfs cash-?outs?, card payments? or bill payments?)"
+        r".*?\b(\d+) minutes?\b"),
+        "f.out_sum_{N}m",
+    ),
+    (
+        r"(?:largest|maximum|max) (?:event\.)?amount .*?card payments?.*?\b120 minutes?\b",
+        "f.card_max_120m",
+    ),
+    (
+        r"(?:largest|maximum|max) (?:event\.)?amount .*?card payments?.*?\b30 minutes?\b",
+        "f.card_max_30m",
+    ),
+    (
+        r"(?:largest|maximum|max) (?:event\.)?amount .*?mfs cash-?outs?.*?\b45 minutes?\b",
+        "f.cash_max_45m",
+    ),
+    (
+        r"(?:largest|maximum|max) (?:event\.)?amount .*?transfers?.*?\b60 minutes?\b",
+        "f.tr_max_60m",
+    ),
+    # distinct counts
+    (
+        (r"(?:number of )?(?:different|distinct) (?:values of (?:event\.)?agent_id|(?:mfs )?agents?) "
+        r".*?mfs cash-?outs?.*?\b90 minutes?\b"),
+        "f.agents_90m",
+    ),
+    (
+        (r"(?:number of )?(?:different|distinct) (?:values of (?:event\.)?account_id|senders?|payers?|accounts?) "
+        r".*?(?:same )?payee.*?\b15 minutes?\b"),
+        "f.senders_15m",
+    ),
+    (
+        (r"(?:number of )?(?:different|distinct) (?:values of (?:event\.)?account_id|senders?|payers?|accounts?) "
+        r".*?(?:same )?payee.*?\b30 minutes?\b"),
+        "f.cp_senders_30m",
+    ),
+    (
+        (r"(?:number of )?(?:different|distinct) (?:values of (?:event\.)?account_id|senders?|payers?|accounts?) "
+        r".*?(?:same )?payee.*?\b60 minutes?\b.*?(?:including|current event also counts|current also counts|also counts)"),
+        "f.senders_to_cp_60m",
+    ),
+    (
+        (r"(?:number of )?(?:different|distinct) (?:values of (?:event\.)?account_id|senders?|payers?|accounts?) "
+        r".*?(?:same )?payee.*?\b60 minutes?\b"),
+        "f.payers_60m",
+    ),
+    (
+        (r"(?:number of )?(?:different|distinct) (?:values of (?:event\.)?customer\.id|customers?|people) "
+        r".*?same device.*?\b60 minutes?\b"),
+        "f.dev_people_60m",
+    ),
+    (
+        (r"(?:number of )?(?:different|distinct) (?:values of (?:event\.)?device_id|devices?) "
+        r".*?same customer.*?\b60 minutes?\b"),
+        "f.devices_60m",
+    ),
+    # device big transactions (must precede outgoing counts)
+    (
+        (
+            r"(?:transfers? or mfs cash-?outs?|mfs cash-?outs? or transfers?) "
+            r"(?:of|from|on) (?:the )?same device "
+            r"(?:whose (?:event\.)?amount is |with (?:event\.)?amount )?"
+            r"(?:at least )?10000(?: taka)? in the 60 minutes? before"
+        ),
+        "f.dev_big_60m",
+    ),
+    # small card payments (10m, <= 100) must precede card_count_10m
+    (
+        (r"(?:earlier )?card payments? (?:of|on) (?:the )?same card "
+        r"(?:whose (?:event\.)?amount is |with (?:event\.)?amount )?"
+        r"(?:at most 100|100(?: taka)? or less|no more than 100).*?\b10 minutes?\b"),
+        "f.small_card_10m",
+    ),
+    (
+        (r"(?:earlier )?card payments? (?:of|on) (?:the )?same card.*?\b10 minutes?\b"
+        r".*?(?:at most 100|100(?: taka)? or less|no more than 100)"),
+        "f.small_card_10m",
+    ),
+    # card payment counts
+    (
+        r"(?:earlier )?card payments? (?:of|on) (?:the )?same card.*?\b5 minutes?\b",
+        "f.card_cnt_5m",
+    ),
+    (
+        r"(?:earlier )?card payments? (?:of|on) (?:the )?same card.*?\b10 minutes?\b",
+        "f.card_count_10m",
+    ),
+    (
+        r"(?:earlier )?card payments? (?:of|on) (?:the )?same card.*?\b15 minutes?\b",
+        "f.card_txn_15m",
+    ),
+    (
+        r"(?:earlier )?card payments? (?:of|on) (?:the )?same card.*?\b30 minutes?\b",
+        "f.card_30m",
+    ),
+    # bill pay and MFS cash-out counts
+    (
+        r"(?:earlier )?bill payments? (?:of|from) (?:the )?same account.*?\b20 minutes?\b",
+        "f.bills_20m",
+    ),
+    (
+        r"(?:earlier )?mfs cash-?outs? (?:of|from) (?:the )?same account.*?\b10 minutes?\b",
+        "f.cashouts_10m",
+    ),
+    (
+        r"(?:earlier )?mfs cash-?outs? (?:of|by) (?:the )?same customer.*?\b60 minutes?\b",
+        "f.cash_count_60m",
+    ),
+    # outgoing payment counts
+    (
+        (r"(?:number of |count of )?(?:earlier )?(?:outgoing )?payments? "
+        r"\(transfers?, mfs cash-?outs?, card payments? or bill payments?\)"),
         "f.out_count_{N}m",
     ),
     (
-        r"(?:number of |count of )?(?:outgoing )?payments? "
-        + r"\(transfers?, mfs cash-?outs?, card payments? or bill payments?\)",
+        r"(?:number of |count of )?(?:earlier )?outgoing payments?.*?\b(\d+) minutes?\b",
         "f.out_count_{N}m",
     ),
-    # SIM swap
+    # latest values (must precede generic event field phrases)
+    (
+        r"(?:event\.)?memo of (?:the )?latest (?:earlier )?(?:transfer or mfs cash-?out|mfs cash-?out or transfer|outgoing)",
+        "f.last_out_memo",
+    ),
+    (
+        r"latest (?:earlier )?(?:transfer or mfs cash-?out|outgoing)(?:'s)? memo",
+        "f.last_out_memo",
+    ),
+    (
+        r"(?:event\.)?memo of (?:the )?latest (?:earlier )?transfer\b",
+        "f.last_memo",
+    ),
+    (
+        r"latest (?:earlier )?transfer(?:'s)? memo",
+        "f.last_memo",
+    ),
+    (
+        r"(?:event\.)?method of (?:the )?latest (?:earlier )?password reset",
+        "f.last_reset_method",
+    ),
+    (
+        r"latest (?:earlier )?password reset(?:'s)? method",
+        "f.last_reset_method",
+    ),
+    (
+        r"(?:event\.)?new_device_id of (?:the )?latest (?:earlier )?device change",
+        "f.new_device",
+    ),
+    (
+        r"(?:new device|device after (?:the )?change) of (?:the )?latest (?:earlier )?device change",
+        "f.new_device",
+    ),
+    # SIM swap / minutes since
     (
         r"(?:latest )?sim swap was (\d+) minutes? ago or less",
         "f.mins_since_sim_swap",
@@ -180,28 +368,36 @@ _FIXED_PHRASES: list[tuple[str, str]] = [
         "f.mins_since_sim_swap",
     ),
     (
-        r"minutes? since (?:the )?(?:latest )?sim swap",
+        r"minutes? since (?:the )?(?:latest (?:earlier )?)?sim swap",
         "f.mins_since_sim_swap",
+    ),
+    (
+        r"minutes? since (?:the )?(?:latest (?:earlier )?)?device change",
+        "f.mins_since_device_change",
+    ),
+    (
+        r"minutes? since (?:the )?(?:latest (?:earlier )?)?password reset",
+        "f.mins_since_reset",
+    ),
+    (
+        r"minutes? since (?:the )?(?:latest (?:earlier )?)?(?:last )?outgoing payment",
+        "f.mins_since_out",
+    ),
+    (
+        r"minutes? since (?:the )?(?:latest (?:earlier )?)?(?:failed|unsuccessful) login",
+        "f.mins_since_fail",
+    ),
+    (
+        r"minutes? since (?:the )?(?:latest (?:earlier )?)?(?:successful )?login",
+        "f.mins_since_login",
     ),
     # new counterparty
     (
-        r"transfer to a payee (?:this customer |the customer |they )?has never paid before",
+        r"transfer to a payee (?:this customer |the customer |they )?(?:has|have) never paid before",
         "counterparty.is_new",
     ),
     (
-        r"transfer to a payee they have never paid before",
-        "counterparty.is_new",
-    ),
-    (
-        r"transfer to a payee this customer has never paid before",
-        "counterparty.is_new",
-    ),
-    (
-        r"payee (?:this customer |the customer |they )?has never paid before",
-        "counterparty.is_new",
-    ),
-    (
-        r"payee they have never paid before",
+        r"payee (?:this customer |the customer |they )?(?:has|have) never paid before",
         "counterparty.is_new",
     ),
     (
@@ -212,64 +408,145 @@ _FIXED_PHRASES: list[tuple[str, str]] = [
         r"payee is new",
         "counterparty.is_new",
     ),
-    # device big transactions
+    # counterparty first_seen_days
     (
-        (
-            r"(?:transfers? or mfs cash-?outs?|mfs cash-?outs? or transfers?) "
-            r"(?:of|from) the same device "
-            r"(?:whose (?:event\.)?amount is |with (?:event\.)?amount )?"
-            r"(?:at least )?10000(?: taka)? in the 60 minutes? before"
-        ),
-        "f.dev_big_60m",
+        r"(?:how many )?days (?:ago|since) .*?first paid (?:this|the) payee",
+        "counterparty.first_seen_days",
     ),
-    # device change / other "minutes since"
-    (r"minutes? since (?:the )?device change", "f.mins_since_device_change"),
-    (r"minutes? since (?:the )?password reset", "f.mins_since_reset"),
-    (r"minutes? since (?:the )?outgoing payment", "f.mins_since_out"),
-    (r"minutes? since (?:the )?last outgoing payment", "f.mins_since_out"),
     # geo
-    (r"made from (?:the )?(?:customer'?s? )?home (?:city|district|geo|place)",
-     "txn.geo_is_home"),
+    (
+        r"made from (?:the )?(?:customer'?s? )?home (?:city|district|geo|place)",
+        "txn.geo_is_home",
+    ),
     (r"geo is (?:exactly )?(?:the )?customer'?s? home_geo", "txn.geo_is_home"),
     (r"is in the customer'?s? home (?:city|district)", "txn.geo_is_home"),
+    (r"whether (?:the )?geo is (?:the )?customer'?s? home", "txn.geo_is_home"),
     # balance / hour / pct
     (r"available balance", "account.balance"),
     (r"account balance", "account.balance"),
-    (r"hour of the day", "txn.hour"),
-    (r"percent of (?:the )?(?:customer'?s? )?(?:average )?monthly (?:outgoing|out)",
-     "txn.amount_pct_of_monthly_avg"),
+    (r"hour (?:of the day|in dhaka)", "txn.hour"),
+    (
+        r"percent of (?:the )?(?:customer'?s? )?(?:average )?monthly (?:outgoing|out)",
+        "txn.amount_pct_of_monthly_avg",
+    ),
     # confirmed fraud
-    (r"payee (?:is |was )?(?:already )?confirmed as a fraudster",
-     "counterparty.confirmed_fraud"),
+    (
+        r"payee (?:is |was )?(?:already )?confirmed as a fraudster",
+        "counterparty.confirmed_fraud",
+    ),
     (r"confirmed fraudster payee", "counterparty.confirmed_fraud"),
     # beneficiary add
-    (r"minutes? since (?:the )?(?:customer )?added (?:this|the) payee as a beneficiary",
-     "counterparty.mins_since_beneficiary_add"),
-    (r"minutes? since (?:the )?beneficiary was added",
-     "counterparty.mins_since_beneficiary_add"),
+    (
+        r"minutes? since (?:the )?(?:customer )?added (?:this|the) payee as a beneficiary",
+        "counterparty.mins_since_beneficiary_add",
+    ),
+    (
+        r"minutes? since (?:the )?beneficiary was added",
+        "counterparty.mins_since_beneficiary_add",
+    ),
 ]
 
-#: Event field phrase -> keyword.
+#: Event field phrase -> keyword (more specific phrases first).
 _EVENT_FIELD_PHRASES: list[tuple[str, str]] = [
-    (r"\bthe amount\b", "event.amount"),
-    (r"\bamount of (?:the|this) (?:payment|transfer|transaction)\b", "event.amount"),
-    (r"\bthe rail\b", "event.rail"),
+    (r"\b(?:the )?event type\b|\btype of (?:the |this )?event\b", "event.type"),
+    (
+        r"\b(?:the )?amount of (?:the |this )?(?:payment|transfer|transaction|cash-?out|bill)\b|\bthe amount\b",
+        "event.amount",
+    ),
+    (r"\b(?:the )?payee'?s? account(?: id)?\b", "event.counterparty.account_id"),
+    (r"\b(?:the )?payee'?s? bank\b", "event.counterparty.bank"),
+    (r"\b(?:the )?payee'?s? name\b", "event.counterparty.name"),
+    (
+        r"\bdate (?:this|the) customer first paid (?:this|the) payee\b",
+        "event.counterparty.first_seen",
+    ),
+    (
+        r"\b(?:the )?(?:saved )?beneficiary'?s? account(?: id)?\b|\baccount added as a beneficiary\b",
+        "event.beneficiary.account_id",
+    ),
+    (
+        r"\b(?:the )?(?:saved )?beneficiary'?s? bank\b|\bsaved payee'?s? bank\b",
+        "event.beneficiary.bank",
+    ),
+    (
+        r"\b(?:the )?(?:saved )?beneficiary'?s? name\b|\bsaved payee'?s? name\b",
+        "event.beneficiary.name",
+    ),
+    (r"\b(?:the )?(?:source )?account(?: id)?\b", "event.account_id"),
+    (r"\b(?:the )?customer'?s? segment\b|\bthe segment\b", "event.customer.segment"),
+    (
+        (r"\b(?:elderly|student|salaried|business|expat family|general) customers?\b"
+        r"|\bcustomer is (?:a |an )?(?:student|salaried|business|elderly|expat family|general)\b"),
+        "event.customer.segment",
+    ),
+    (
+        (r"\b(?:the )?customer'?s? age band\b|\bthe age band\b"
+        r"|\baged (?:18-25|26-35|36-45|46-59|60\+|60 or more|60 or older)\b"),
+        "event.customer.age_band",
+    ),
+    (
+        r"\bdays since (?:the )?(?:customer'?s? )?account was opened\b|\b(?:customer'?s? )?account age(?: in days)?\b",
+        "event.customer.account_age_days",
+    ),
+    (
+        r"\bdays since (?:the )?customer'?s? last activity(?: before tonight)?\b|\blast active days\b",
+        "event.customer.last_active_days",
+    ),
+    (
+        r"\b(?:customer'?s? )?average monthly outgoing(?: amount)?\b",
+        "event.customer.avg_monthly_out",
+    ),
+    (
+        r"\b(?:the )?(?:customer'?s? )?home (?:city|district|geo)\b",
+        "event.customer.home_geo",
+    ),
+    (r"\bthe customer'?s? id\b", "event.customer.id"),
+    (r"\bthe old device(?: id)?\b|\bdevice before (?:the )?change\b", "event.old_device_id"),
+    (r"\bthe new device(?: id)?\b|\bdevice after (?:the )?change\b", "event.new_device_id"),
+    (r"\bthe device\b|\bdevice (?:id|used)\b", "event.device_id"),
+    (
+        r"\bthe (?:transfer )?rail\b|\b(?:sent )?(?:by|over) (?:npsb|beftn|rtgs|internal)\b",
+        "event.rail",
+    ),
     (r"\bthe memo\b", "event.memo"),
-    (r"\bthe device\b", "event.device_id"),
-    (r"\bdevice (?:id|used)\b", "event.device_id"),
-    (r"\bthe geo\b", "event.geo"),
-    (r"\bthe segment\b", "event.customer.segment"),
-    (r"\bthe age band\b", "event.customer.age_band"),
-    (r"\bthe home (?:city|district|geo)\b", "event.customer.home_geo"),
-    (r"\bthe payee'?s? account\b", "event.counterparty.account_id"),
+    (
+        r"\bthe geo\b|\b(?:city|district|place) where (?:the|this) event was made\b",
+        "event.geo",
+    ),
     (r"\bthe merchant'?s? country\b", "event.merchant.country"),
-    (r"\bthe merchant'?s? category\b", "event.merchant.category"),
-    (r"\bthe card\b", "event.card_id"),
-    (r"\bthe agent\b", "event.agent_id"),
-    (r"\bthe biller category\b", "event.biller_category"),
-    (r"\bthe entry mode\b", "event.entry_mode"),
-    (r"\bthe customer'?s? segment\b", "event.customer.segment"),
-    (r"\bthe customer'?s? age band\b", "event.customer.age_band"),
+    (
+        r"\bthe merchant'?s? category\b|\bwhat the merchant sells\b",
+        "event.merchant.category",
+    ),
+    (r"\bthe merchant(?: id)?\b", "event.merchant.id"),
+    (r"\bthe entry mode\b|\bhow the card was used\b", "event.entry_mode"),
+    (r"\bthe (?:mfs )?agent(?: id)?\b", "event.agent_id"),
+    (r"\bthe card(?: id| used)?\b", "event.card_id"),
+    (r"\bthe biller category\b|\b(?:kind|type) of bill\b", "event.biller_category"),
+    (
+        r"\bthe source country\b|\bwhere the remittance came from\b",
+        "event.source_country",
+    ),
+    (r"\b(?:the )?(?:salary )?source\b|\bwho paid the salary\b", "event.source"),
+    (
+        r"\bwhether the login (?:succeeded|worked)\b|\blogin (?:succeeded|success)\b",
+        "event.success",
+    ),
+    (
+        r"\b(?:the )?(?:password )?reset method\b|\bhow the password was reset\b|\bthe method\b",
+        "event.method",
+    ),
+    (r"\bthe (?:referenced |earlier )?seq\b|\bseq of the earlier event\b", "event.ref_seq"),
+    (r"\bthe (?:analyst )?verdict\b", "event.verdict"),
+    (r"\bthe customer\b", "event.customer.id"),
+    (
+        (
+            r"\b(?:it is |this is )?(?:a |an )(?:transfer|mfs cash-?out|card payment|"
+            r"bill payment|salary credit|incoming remittance|login|device change|"
+            r"sim swap|password reset|beneficiary add|analyst verdict)\b"
+        ),
+        "event.type",
+    ),
 ]
 
 #: Boundary phrase -> operator.
@@ -283,6 +560,7 @@ _BOUNDARY_OPS: list[tuple[str, str]] = [
     (r"\bup to\b", "lte"),
     (r"\bexactly\b", "eq"),
     (r"\bequal to\b", "eq"),
+    (r"\bequals\b", "eq"),
     (r"\bis\b", "eq"),
     (r"\bmore than\b", "gt"),
     (r"\bgreater than\b", "gt"),
@@ -468,26 +746,41 @@ def _resolve_fact_phrase(phrase: str) -> FactPhrase | None:
     if not p:
         return None
 
-    # The fixed phrases first: they carry both the window and the threshold.
+    # The fixed phrases first: some carry both threshold and window.
     for pattern, keyword in _FIXED_PHRASES:
         m = re.search(pattern, p)
         if m:
             groups = list(m.groups())
             if keyword == "f.failed_logins_{N}m":
-                number = int(groups[0])
-                window = int(groups[1])
+                if len(groups) >= 2:
+                    number = int(groups[0])
+                    window = int(groups[1])
+                else:
+                    number = None
+                    window = int(groups[0])
+                if window == 25:
+                    return FactPhrase("f.failed_25m", number=number)
                 return FactPhrase(_feature_keyword(keyword, window), number=number)
             if keyword == "f.out_count_{N}m":
-                threshold = int(groups[0]) if groups and groups[0] else None
-                window_match = re.search(r"(\d+) minutes? before", p)
-                if window_match is None:
-                    return None
-                window = int(window_match.group(1))
+                if r"(\d+) minutes?" in pattern and groups:
+                    threshold = None
+                    window = int(groups[0])
+                else:
+                    threshold = int(groups[0]) if groups and groups[0] else None
+                    window_match = re.search(r"(\d+) minutes? before", p)
+                    if window_match is None:
+                        return None
+                    window = int(window_match.group(1))
+                if window == 60:
+                    return FactPhrase("f.out_cnt_60m", number=threshold)
                 return FactPhrase(
                     _feature_keyword(keyword, window), number=threshold
                 )
+            if keyword == "f.out_sum_{N}m":
+                window = int(groups[0])
+                return FactPhrase(_feature_keyword(keyword, window), number=None)
             number = None
-            if keyword == "f.mins_since_sim_swap":
+            if keyword == "f.mins_since_sim_swap" and groups:
                 number = int(groups[0])
             return FactPhrase(keyword, number=number)
 
@@ -505,13 +798,19 @@ def _resolve_fact_phrase(phrase: str) -> FactPhrase | None:
         if re.search(pattern, p):
             return FactPhrase(keyword)
 
-    # Bare keyword names.
-    for keyword in FEATURES:
-        if keyword in p:
+    # Bare keyword names (longest first so prefixes never shadow longer names).
+    for keyword in sorted(FEATURES, key=len, reverse=True):
+        if re.search(rf"(?<![a-z0-9_.]){re.escape(keyword)}(?![a-z0-9_])", p):
             return FactPhrase(keyword)
-    for keyword in BUILTIN_FACTS:
-        if keyword in p:
+    for keyword in sorted(BUILTIN_FACTS, key=len, reverse=True):
+        if re.search(rf"(?<![a-z0-9_.]){re.escape(keyword)}(?![a-z0-9_])", p):
             return FactPhrase(keyword)
+    for keyword in sorted(EVENT_FIELDS, key=len, reverse=True):
+        if re.search(rf"(?<![a-z0-9_.]){re.escape(keyword)}(?![a-z0-9_])", p):
+            return FactPhrase(keyword)
+    bare_f = re.search(r"\b(f\.[a-z0-9_]+)\b", p)
+    if bare_f:
+        return FactPhrase(bare_f.group(1))
 
     return None
 
@@ -589,13 +888,29 @@ def _extract_comparison_int(phrase: str) -> int | None:
             r"less than|fewer than)\s*(?:the number\s*)?(-?\d+)\b"
         ),
     ):
-        m = re.search(pattern, phrase)
-        if m:
-            return int(m.group(1))
+        matches = re.findall(pattern, phrase)
+        if matches:
+            return int(matches[-1])
     matches = re.findall(r"(?<![A-Za-z0-9_.-])(-?\d+)\b", phrase)
     if matches:
         return int(matches[-1])
     return None
+
+
+_EVENT_TYPE_WORDS: tuple[tuple[str, str], ...] = (
+    (r"\bmfs cash-?outs?\b", "MFS_CASHOUT"),
+    (r"\bcard payments?\b", "CARD_TXN"),
+    (r"\bbill payments?\b", "BILL_PAY"),
+    (r"\bsalary credits?\b", "SALARY_CREDIT"),
+    (r"\bincoming remittances?\b", "REMITTANCE_IN"),
+    (r"\bdevice changes?\b", "DEVICE_CHANGE"),
+    (r"\bsim swaps?\b", "SIM_SWAP"),
+    (r"\bpassword resets?\b", "PASSWORD_RESET"),
+    (r"\bbeneficiary adds?\b", "BENEFICIARY_ADD"),
+    (r"\banalyst verdicts?\b", "ANALYST_VERDICT"),
+    (r"\btransfers?\b", "TRANSFER"),
+    (r"\blogins?\b", "LOGIN"),
+)
 
 
 def _parse_value(
@@ -606,16 +921,13 @@ def _parse_value(
     if quoted:
         return quoted[0]
 
+    # Explicit type-mismatch literals ("the number 1" even on boolean/string facts).
+    num_type = re.search(r"\bthe number (-?\d+)\b", phrase)
+    if num_type:
+        return int(num_type.group(1))
+
     if number is not None:
         return number
-
-    # A number the phrase names explicitly wins over the default value, so
-    # "whether the payee is new equals the number 1" compares against 1 and
-    # never matches a boolean.
-    if keyword in _BOOLEAN_FACTS:
-        m = re.search(r"\bthe number (-?\d+)\b", phrase)
-        if m:
-            return int(m.group(1))
 
     # A number in the phrase, when the fact is numeric (or an unknown/unlisted
     # feature/concept compared numerically).
@@ -637,6 +949,13 @@ def _parse_value(
         return True
     if keyword == "counterparty.confirmed_fraud":
         return True
+    if keyword == "txn.geo_is_home":
+        return True
+    if keyword == "event.success":
+        if re.search(r"\b(?:succeeded|worked)\b", phrase):
+            return True
+        if re.search(r"\bfailed\b", phrase):
+            return False
 
     # Enum-valued event fields.
     if keyword == "event.rail":
@@ -644,16 +963,26 @@ def _parse_value(
             if re.search(rf"\b{rail}\b", phrase):
                 return rail.upper()
     if keyword == "event.customer.segment":
-        squeezed = phrase.replace(" ", "_")
-        for seg in (
-            "student", "salaried", "business", "elderly", "expat_family", "general",
-        ):
-            if re.search(rf"\b{seg}\b", squeezed):
+        if re.search(r"\bexpat[\s_]+family\b", phrase):
+            return "EXPAT_FAMILY"
+        for seg in ("student", "salaried", "business", "elderly", "general"):
+            if re.search(rf"\b{seg}\b", phrase):
                 return seg.upper()
+    if keyword == "event.customer.age_band":
+        if re.search(r"\b(?:aged )?(?:60\+|60 or more|60 or older)\b", phrase):
+            return "60+"
+        for band in ("18-25", "26-35", "36-45", "46-59"):
+            if re.search(rf"\b{re.escape(band)}\b", phrase):
+                return band
     if keyword == "event.entry_mode":
-        for mode in ("online", "pos"):
-            if re.search(rf"\b{mode}\b", phrase):
-                return mode.upper()
+        if re.search(r"\b(?:point of sale|in person|pos)\b", phrase):
+            return "POS"
+        if re.search(r"\bonline\b", phrase):
+            return "ONLINE"
+    if keyword == "event.type":
+        for pattern, ev_type in _EVENT_TYPE_WORDS:
+            if re.search(pattern, phrase):
+                return ev_type
     if keyword == "event.verdict":
         for v in ("fraud", "legit"):
             if re.search(rf"\b{v}\b", phrase):
@@ -679,8 +1008,11 @@ def _find_operator(phrase: str) -> str | None:
     if re.search(r"\bis one of\b|\bis one of these\b", phrase):
         return "in"
     # The desk never uses a vague boundary word (Rule Language Section 1.7).
+    # Ignore "sum ... over" (feature phrasing) and quoted literals.
+    vague_check = re.sub(r'"[^"]*"', "", phrase)
+    vague_check = re.sub(r"\bsum\b.*?\bover\b", "sum", vague_check)
     for word in _VAGUE_BOUNDARY_WORDS:
-        if re.search(rf"\b{word}\b", phrase):
+        if re.search(rf"\b{word}\b", vague_check):
             raise CompilationError(f"vague boundary word {word!r}")
     for pattern, op in _BOUNDARY_OPS:
         if re.search(pattern, phrase):
@@ -727,6 +1059,10 @@ def _parse_list_values(phrase: str) -> list[Any] | None:
         if q:
             items.append(q[0])
             continue
+        num_type = re.search(r"\bthe number (-?\d+)\b", part)
+        if num_type:
+            items.append(int(num_type.group(1)))
+            continue
         if re.search(r"\btrue\b", part):
             items.append(True)
             continue
@@ -741,6 +1077,18 @@ def _parse_list_values(phrase: str) -> list[Any] | None:
     return items if items else None
 
 
+_ENUM_ASSERTION_FACTS = frozenset(
+    {
+        "event.rail",
+        "event.customer.segment",
+        "event.customer.age_band",
+        "event.entry_mode",
+        "event.type",
+        "event.verdict",
+    }
+)
+
+
 def _parse_leaf(phrase: str) -> Condition:
     """Parse one fact comparison."""
     op = _find_operator(phrase)
@@ -752,11 +1100,20 @@ def _parse_leaf(phrase: str) -> Condition:
         # missing fact keyword that evaluates to None rather than failing 422.
         slug = re.sub(r"[^a-z0-9]+", "_", phrase.lower()).strip("_")[:48] or "fact"
         resolved = FactPhrase(keyword=f"unknown.{slug}")
+    if (
+        resolved.keyword == "event.customer.age_band"
+        and re.search(r"\baged (?:18-25|26-35|36-45|46-59|60\+|60 or more|60 or older)\b", phrase)
+        and op not in ("neq", "in", "not_in", "is_missing")
+    ):
+        op = "eq"
     if op is None:
-        # A boolean fact stated as a plain assertion ("it is a transfer to a
-        # payee they have never paid before") compares equal to true.
+        # A boolean or plain-word enum fact stated as an assertion compares equal.
         if resolved.keyword in _BOOLEAN_FACTS:
             return Condition(fact=resolved.keyword, op="eq", value=True)
+        if resolved.keyword in _ENUM_ASSERTION_FACTS:
+            enum_val = _parse_value(resolved.keyword, phrase, None)
+            if enum_val is not None:
+                return Condition(fact=resolved.keyword, op="eq", value=enum_val)
         raise CompilationError(f"no operator in {phrase!r}")
     if op == "is_missing":
         return Condition(fact=resolved.keyword, op="is_missing", value=None)
@@ -813,9 +1170,18 @@ def _parse_condition(text: str) -> Condition:
     # "all of an empty list of conditions are met, which is always true"
     if re.search(r"all of an empty list", t):
         return Condition(all=[])
-    # "one of an empty list of values, which is never true"
-    if re.search(r"one of an empty list", t) and _resolve_fact_phrase(t) is None:
+    # "any (one) of an empty list of conditions..."
+    if re.search(r"any(?: one)? of an empty list", t):
         return Condition(any=[])
+    # "one of an empty list of values, which is never true"
+    if re.search(r"\bnone of an empty list", t):
+        if _resolve_fact_phrase(t) is None:
+            return Condition(all=[])
+        return _parse_leaf(t)
+    if re.search(r"\bone of an empty list", t):
+        if _resolve_fact_phrase(t) is None:
+            return Condition(any=[])
+        return _parse_leaf(t)
 
     # "either A or B" names a nested any-group.
     either_match = re.match(r"^either\s+(.+)$", t)
@@ -871,15 +1237,37 @@ def _parse_condition(text: str) -> Condition:
             ]
         )
 
-    # A bare "and" / "or" chain of leaves.
+    # A bare "and" / "or" chain of leaves (only split when every side is a clause,
+    # so "or" inside a phrase like "transfers or MFS cash-outs" is never split).
     and_parts = _split_top_level(t, ("and",))
-    if len(and_parts) > 1:
+    if len(and_parts) > 1 and all(_is_clause_part(p) for p in and_parts):
         return Condition(all=[_parse_condition(p) for p in and_parts])
     or_parts = _split_top_level(t, ("or",))
-    if len(or_parts) > 1:
+    if len(or_parts) > 1 and all(_is_clause_part(p) for p in or_parts):
         return Condition(any=[_parse_condition(p) for p in or_parts])
 
     return _parse_leaf(t)
+
+
+def _is_clause_part(part: str) -> bool:
+    """Return True when `part` can stand alone as a condition clause."""
+    p = part.strip().strip(",.;")
+    if not p:
+        return False
+    if re.match(r"^(?:it is not the case that |not |both |either )", p):
+        return True
+    if re.search(r"(?:all|any(?: one)?) of an empty list", p):
+        return True
+    head_alt = "|".join(re.escape(h) for h in _GROUP_HEAD)
+    if re.match(rf"^({head_alt})\s*:", p):
+        return True
+    if _find_operator(p) is not None:
+        return True
+    resolved = _resolve_fact_phrase(p)
+    return bool(
+        resolved is not None
+        and resolved.keyword in (_BOOLEAN_FACTS | _ENUM_ASSERTION_FACTS)
+    )
 
 
 # --- outcome parsing ---------------------------------------------------------

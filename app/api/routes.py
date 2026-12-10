@@ -350,6 +350,7 @@ async def evaluate_rules_route(request: Request) -> JSONResponse:
             return _error(422, f"COMPILATION_FAILED: {exc}")
 
         from ..engine.facts import compute_facts
+        from ..engine.keywords import BUILTIN_FACTS, FEATURES
         from ..engine.ruleset import evaluate_condition
 
         account = accounts.get(event.account_id or "")
@@ -366,7 +367,7 @@ async def evaluate_rules_route(request: Request) -> JSONResponse:
         facts = {
             name: value
             for name, value in all_facts.items()
-            if not name.startswith("event.")
+            if name in FEATURES or name in BUILTIN_FACTS
         }
 
         matched: list[str] = []
